@@ -61,6 +61,7 @@ jobs:
         with:
           go-version-file: 'SmartPot-API/go.mod'
           cache: true
+          cache-dependency-path: SmartPot-API/go.sum
 
       - name: Set up Java 21
         uses: actions/setup-java@v4
@@ -72,6 +73,12 @@ jobs:
         uses: actions/setup-python@v5
         with:
           python-version: '3.12'
+
+      - name: Cache pinned TLA+ / TLC artifacts
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/smartpot-formal
+          key: smartpot-formal-tlc-${{ hashFiles('.github/tools/formal/manifest.json') }}
 
       # Emite trazas NDJSON reales desde las pruebas de Go antes de verificarlas en TLC.
       - name: Emit real Go execution traces
