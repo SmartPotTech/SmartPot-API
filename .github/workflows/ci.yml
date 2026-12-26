@@ -36,4 +36,60 @@ jobs:
         run: go build ./...
 
       - name: Test
-        run: go test ./...
+        run: go test -race ./...
+
+  formal-tla:
+    name: Formal Verification (TLA+ & Trace Refinement)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout SmartPot-API
+        uses: actions/checkout@v7
+        with:
+          path: SmartPot-API
+
+      - name: Checkout formal toolchain (.github)
+        uses: actions/checkout@v7
+        with:
+          repository: SmartPotTech/.github
+          path: .github
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: 'SmartPot-API/go.mod'
+          cache: true
+
+      - name: Set up Java 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      # Emite trazas NDJSON reales desde las pruebas de Go antes de verificarlas en TLC.
+      - name: Emit real Go execution traces
+        working-directory: SmartPot-API
+        env:
+          SMARTPOT_TLA_TRACE_DIR: ${{ runner.temp }}/smartpot-traces
+        run: |
+          go test -count=1 -run 'TestTlaTrace' \
+            ./internal/commands ./internal/mqtt ./internal/security ./internal/ai
+
+      - name: Run SmartPot-API TLA+ specs, negative mutations and trace validation
+        run: |
+          for filter in CyberPhysicalCommandLoop MqttAuthnKeyRotationAndEviction AuthSessionMcpAndQuotas TelemetryAgentAndAIResilience; do
+            python .github/tools/formal/run_tlc.py --suite .github/tools/formal/suite.json --filter "$filter"
+          done
+          TDIR="${{ runner.temp }}/smartpot-traces"
+          python .github/tools/formal/run_tlc.py --spec SmartPot-API/formal/tla/CyberPhysicalCommandLoop_Trace.tla --trace-file "$TDIR/cyber_physical_api.ndjson" --coverage 0 --workers 1
+          python .github/tools/formal/run_tlc.py --spec SmartPot-API/formal/tla/MqttAuthnKeyRotationAndEviction_Trace.tla --trace-file "$TDIR/mqtt_authn.ndjson" --coverage 0 --workers 1
+          python .github/tools/formal/run_tlc.py --spec SmartPot-API/formal/tla/AuthSessionMcpAndQuotas_Trace.tla --trace-file "$TDIR/auth_session_api.ndjson" --coverage 0 --workers 1
+          python .github/tools/formal/run_tlc.py --spec SmartPot-API/formal/tla/TelemetryAgentAndAIResilience_Trace.tla --trace-file "$TDIR/telemetry_breaker.ndjson" --coverage 0 --workers 1
+          python .github/tools/formal/run_tlc.py --spec SmartPot-API/formal/tla/TelemetryAgentAndAIResilience_Trace.tla --trace-file "$TDIR/telemetry_agent.ndjson" --coverage 0 --workers 1
