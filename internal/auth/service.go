@@ -89,7 +89,7 @@ func (s *Service) Register(ctx context.Context, req RegisterRequest) (AuthRespon
 		return AuthResponse{}, err
 	}
 	s.mailer.SendWelcome(u.Name, u.Email)
-	return s.authResponse(u)
+	return s.authResponse(ctx, u)
 }
 
 // Login valida las credenciales y devuelve un token.
@@ -107,7 +107,7 @@ func (s *Service) Login(ctx context.Context, req LoginRequest) (AuthResponse, er
 	if !security.PasswordMatches(req.Password, u.PasswordHash) {
 		return AuthResponse{}, apperr.Unauthorized(invalidCredentials)
 	}
-	return s.authResponse(u)
+	return s.authResponse(ctx, u)
 }
 
 // RequestPasswordReset genera y envía el enlace si la cuenta existe (siempre 202).
@@ -180,8 +180,10 @@ func (s *Service) ResetPassword(ctx context.Context, req ResetPasswordRequest) e
 	if err := s.tokens.DeleteByUserID(ctx, u.HexID()); err != nil {
 		return err
 	}
-	// Un reset invalida los JWT emitidos antes del cambio (H-04 de Audit_05).
-	s.jwt.BumpUserVersion(u.HexID())
+	// Un reset invalida de forma durable los JWT emitidos antes del cambio (H8 / H-04).
+	if err := s.jwt.BumpUserVersionContext(ctx, u.HexID()); err != nil {
+		return err
+	}
 	if _, err := s.notifier.Notify(ctx, u.HexID(), "", notifications.TypeInfo, "Password updated",
 		"Your password was updated using the recovery link."); err != nil {
 		return err
@@ -197,12 +199,12 @@ func (s *Service) Logout(c echo.Context) {
 	} else if cookie, err := c.Cookie(security.SessionCookieName); err == nil {
 		raw = strings.TrimSpace(cookie.Value)
 	}
-	s.jwt.Revoke(raw)
+	_ = s.jwt.RevokeContext(c.Request().Context(), raw)
 	security.ClearSessionCookies(c)
 }
 
-func (s *Service) authResponse(u *users.User) (AuthResponse, error) {
-	issued, err := s.jwt.Issue(u.HexID(), u.Email, string(u.Role))
+func (s *Service) authResponse(ctx context.Context, u *users.User) (AuthResponse, error) {
+	issued, err := s.jwt.IssueContext(ctx, u.HexID(), u.Email, string(u.Role))
 	if err != nil {
 		return AuthResponse{}, err
 	}

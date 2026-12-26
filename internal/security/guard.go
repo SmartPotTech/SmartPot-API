@@ -147,7 +147,7 @@ func (s *TokenService) Guard() echo.MiddlewareFunc {
 				raw = strings.TrimSpace(cookie.Value)
 				fromCookie = true
 			}
-			claims, err := s.Parse(raw)
+			claims, err := s.ParseContext(req.Context(), raw)
 			if err != nil {
 				return apperr.Unauthorized("Your session is invalid or has expired. Please log in again")
 			}

@@ -99,6 +99,8 @@ func run() error {
 	// Repositorios: adaptadores de PostgreSQL que implementan los puertos de cada dominio. El esquema (tablas,
 	// hipertabla e índices) lo crea la imagen SmartPot-DB-Postgre, no la API.
 	userRepo := postgres.NewUserRepository(pool.Pool)
+	sessionRepo := postgres.NewSessionRepository(pool.Pool)
+	tokenService.UseSessionBacking(sessionRepo)
 	tokenRepo := postgres.NewTokenRepository(pool.Pool)
 	notificationRepo := postgres.NewNotificationRepository(pool.Pool)
 	cropRepo := postgres.NewCropRepository(pool.Pool)
@@ -157,9 +159,8 @@ func run() error {
 	events.Subscribe(bus, func(e crops.DeletedEvent) { go learningFeed.OnCropDeleted(e) })
 
 	userService := users.NewService(userRepo, clock)
-	userService.AddSessionRevoker(func(_ context.Context, userID string) error {
-		tokenService.BumpUserVersion(userID)
-		return nil
+	userService.AddSessionRevoker(func(ctx context.Context, userID string) error {
+		return tokenService.BumpUserVersionContext(ctx, userID)
 	})
 	userService.AddAccountDeleter(notificationService.DeleteAllForUser)
 	userService.AddAccountDeleter(tokenRepo.DeleteByUserID)
@@ -285,6 +286,9 @@ func run() error {
 		now := clock()
 		if _, err := tokenRepo.DeleteExpired(ctx, now); err != nil {
 			logger.Warn("could not purge expired tokens", "err", err)
+		}
+		if _, err := sessionRepo.DeleteExpiredRevoked(ctx, now); err != nil {
+			logger.Warn("could not purge expired revoked sessions", "err", err)
 		}
 		if _, err := notificationRepo.DeleteOlderThan(ctx, now.Add(-90*24*time.Hour)); err != nil {
 			logger.Warn("could not purge old notifications", "err", err)
