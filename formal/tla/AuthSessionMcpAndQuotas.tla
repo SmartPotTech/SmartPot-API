@@ -1,7 +1,8 @@
 ----------------------- MODULE AuthSessionMcpAndQuotas -----------------------
 \* Especificación formal de sesiones JWT, cuotas transaccionales, tokens de recuperación y MCP.
 \* Modela:
-\*   - SmartPot-API/internal/security/jwt.go (Issue, Parse, Revoke, BumpUserVersion, ForgetUser)
+\*   - SmartPot-API/internal/security/jwt.go (IssueContext, ParseContext, RevokeContext, BumpUserVersionContext, ForgetUser)
+\*   - SmartPot-API/internal/storage/postgres/session.go (CheckSession, SessionVersion, BumpSessionVersion, RevokeJTI)
 \*   - SmartPot-API/internal/security/guard.go (Guard, connectionAllowed, bloqueos de alcance y /device)
 \*   - SmartPot-API/internal/auth/service.go y storage/postgres/authtokens.go (ConsumeByTokenHash atómico)
 \*   - SmartPot-API/internal/storage/postgres/crops.go (InsertWithQuota + pg_advisory_xact_lock)
@@ -33,7 +34,8 @@ VARIABLES
     mode,               \* Dominio ortogonal elegido en Init (evita producto cartesiano artificial)
     clock,              \* Reloj lógico discreto (0..MaxTime)
     userAlive,          \* Existencia de la cuenta en PostgreSQL (tabla users)
-    \* Estado durable de sesiones (arquitectura endurecida para H8: PostgreSQL respalda versión y revocación)
+    \* Estado durable de sesiones (H8: PostgreSQL users.session_version + revoked_jwt_tokens)
+    dbAvailable,        \* Disponibilidad transitoria de PostgreSQL (FALSE fuerza rechazo fail-closed)
     dbUserVer,          \* Versión de sesión durable por usuario (-1 = cuenta borrada)
     dbRevokedJti,       \* Conjunto durable de JTI revocados en logout
     \* Caché efímera Valkey (puede reiniciarse o desalojar entradas en cualquier instante)
@@ -41,7 +43,7 @@ VARIABLES
     cacheRevokedJti,    \* JTI revocados presentes en Valkey
     issuedJwts,         \* JWT emitidos: {[jti, user, ver]}
     badJwtAccepted,     \* Bandera de seguridad H8-A: debe ser siempre FALSE
-    validJwtRejected,   \* Bandera de disponibilidad H8-B: debe ser siempre FALSE
+    validJwtRejected,   \* Bandera de disponibilidad H8-B (con DB operativa): debe ser siempre FALSE
     \* Cuotas transaccionales (H10) con bloqueo asesor por dueño
     totalCrops,         \* Cultivos totales persistidos por cuenta
     virtualCrops,       \* Cultivos virtuales persistidos por cuenta
@@ -66,7 +68,7 @@ VARIABLES
     revokedMcpAccepted  \* Bandera H11: un token revocado pasó API o caché MCP vencida (debe ser FALSE)
 
 vars == <<
-    mode, clock, userAlive, dbUserVer, dbRevokedJti, cacheUserVer, cacheRevokedJti,
+    mode, clock, userAlive, dbAvailable, dbUserVer, dbRevokedJti, cacheUserVer, cacheRevokedJti,
     issuedJwts, badJwtAccepted, validJwtRejected, totalCrops, virtualCrops,
     cropLockHolder, workerCropStep, workerCropUser, activeConns, connLockHolder,
     workerConnStep, workerConnUser, resetPresent, resetConsumedCount,
@@ -100,6 +102,7 @@ Init ==
     /\ mode \in Modes
     /\ clock = 0
     /\ userAlive = [u \in Users |-> TRUE]
+    /\ dbAvailable = TRUE
     /\ dbUserVer = [u \in Users |-> 0]
     /\ dbRevokedJti = {}
     /\ cacheUserVer = [u \in Users |-> -2]
@@ -128,19 +131,20 @@ Init ==
     /\ revokedMcpAccepted = FALSE
 
 -----------------------------------------------------------------------------
-\* Acciones de sesión JWT, recuperación de contraseña y fallo de Valkey (H8, H9)
+\* Acciones de sesión JWT, recuperación de contraseña y fallos de caché/DB (H8, H9)
 -----------------------------------------------------------------------------
 
-\* SmartPot-API/internal/security/jwt.go:65-88 (Issue)
+\* SmartPot-API/internal/security/jwt.go:97-122 (IssueContext lee versión durable de PostgreSQL)
 IssueJwt(u, jti) ==
     /\ mode = "SESSION_RESET"
     /\ u = AnyUser
+    /\ dbAvailable
     /\ userAlive[u]
     /\ ~\E tok \in issuedJwts : tok.jti = jti
-    /\ LET v == EffectiveUserVer(u) IN
+    /\ LET v == dbUserVer[u] IN
        /\ issuedJwts' = issuedJwts \cup {[jti |-> jti, user |-> u, ver |-> v]}
        /\ cacheUserVer' = [cacheUserVer EXCEPT ![u] = v]
-    /\ UNCHANGED <<mode, clock, userAlive, dbUserVer, dbRevokedJti, cacheRevokedJti,
+    /\ UNCHANGED <<mode, clock, userAlive, dbAvailable, dbUserVer, dbRevokedJti, cacheRevokedJti,
                    badJwtAccepted, validJwtRejected, totalCrops, virtualCrops,
                    cropLockHolder, workerCropStep, workerCropUser, activeConns,
                    connLockHolder, workerConnStep, workerConnUser, resetPresent,
@@ -148,31 +152,38 @@ IssueJwt(u, jti) ==
                    mcpCacheValid, mcpCacheAt, readScopeMutated, deviceKeyLeaked,
                    revokedMcpAccepted>>
 
-\* SmartPot-API/internal/security/jwt.go:116-168 (Parse endurecido con respaldo durable)
+\* SmartPot-API/internal/security/jwt.go:151-214 (ParseContext con respaldo durable fail-closed)
 ValidateJwt(tok) ==
     /\ mode = "SESSION_RESET"
     /\ tok \in issuedJwts
-    /\ LET accepted == (~EffectiveRevoked(tok.jti)) /\ (tok.ver = EffectiveUserVer(tok.user))
+    /\ LET accepted ==
+               IF ~dbAvailable THEN FALSE
+               ELSE (~EffectiveRevoked(tok.jti)) /\ (tok.ver = dbUserVer[tok.user])
            expected == JwtShouldBeValid(tok)
        IN
        /\ badJwtAccepted' = (badJwtAccepted \/ (accepted /\ ~expected))
-       /\ validJwtRejected' = (validJwtRejected \/ (~accepted /\ expected))
-       /\ cacheUserVer' = [cacheUserVer EXCEPT ![tok.user] = dbUserVer[tok.user]]
-    /\ UNCHANGED <<mode, clock, userAlive, dbUserVer, dbRevokedJti, cacheRevokedJti,
+       /\ validJwtRejected' = (validJwtRejected \/ (dbAvailable /\ ~accepted /\ expected))
+       /\ IF dbAvailable THEN
+              /\ cacheUserVer' = [cacheUserVer EXCEPT ![tok.user] = dbUserVer[tok.user]]
+              /\ cacheRevokedJti' = IF tok.jti \in dbRevokedJti THEN cacheRevokedJti \cup {tok.jti} ELSE cacheRevokedJti
+          ELSE
+              /\ UNCHANGED <<cacheUserVer, cacheRevokedJti>>
+    /\ UNCHANGED <<mode, clock, userAlive, dbAvailable, dbUserVer, dbRevokedJti,
                    issuedJwts, totalCrops, virtualCrops, cropLockHolder,
                    workerCropStep, workerCropUser, activeConns, connLockHolder,
                    workerConnStep, workerConnUser, resetPresent, resetConsumedCount,
                    mcpTokenOwner, mcpTokenScope, mcpTokenActive, mcpCacheValid,
                    mcpCacheAt, readScopeMutated, deviceKeyLeaked, revokedMcpAccepted>>
 
-\* SmartPot-API/internal/security/jwt.go:171-185 (Revoke en logout)
+\* SmartPot-API/internal/security/jwt.go:223-244 (RevokeContext persiste en revoked_jwt_tokens + Valkey)
 LogoutRevokeJwt(tok) ==
     /\ mode = "SESSION_RESET"
+    /\ dbAvailable
     /\ tok \in issuedJwts
     /\ tok.jti \notin dbRevokedJti
     /\ dbRevokedJti' = dbRevokedJti \cup {tok.jti}
     /\ cacheRevokedJti' = cacheRevokedJti \cup {tok.jti}
-    /\ UNCHANGED <<mode, clock, userAlive, dbUserVer, cacheUserVer, issuedJwts,
+    /\ UNCHANGED <<mode, clock, userAlive, dbAvailable, dbUserVer, cacheUserVer, issuedJwts,
                    badJwtAccepted, validJwtRejected, totalCrops, virtualCrops,
                    cropLockHolder, workerCropStep, workerCropUser, activeConns,
                    connLockHolder, workerConnStep, workerConnUser, resetPresent,
@@ -180,15 +191,16 @@ LogoutRevokeJwt(tok) ==
                    mcpCacheValid, mcpCacheAt, readScopeMutated, deviceKeyLeaked,
                    revokedMcpAccepted>>
 
-\* SmartPot-API/internal/users/service.go:84-112 y jwt.go:188-199 (ChangePassword -> BumpUserVersion)
+\* SmartPot-API/internal/users/service.go:84-112 y jwt.go:254-273 (BumpUserVersionContext atómico en PostgreSQL)
 ChangePasswordBump(u) ==
     /\ mode = "SESSION_RESET"
     /\ u = AnyUser
+    /\ dbAvailable
     /\ userAlive[u]
     /\ dbUserVer[u] < MaxVer
     /\ dbUserVer' = [dbUserVer EXCEPT ![u] = @ + 1]
     /\ cacheUserVer' = [cacheUserVer EXCEPT ![u] = dbUserVer[u] + 1]
-    /\ UNCHANGED <<mode, clock, userAlive, dbRevokedJti, cacheRevokedJti, issuedJwts,
+    /\ UNCHANGED <<mode, clock, userAlive, dbAvailable, dbRevokedJti, cacheRevokedJti, issuedJwts,
                    badJwtAccepted, validJwtRejected, totalCrops, virtualCrops,
                    cropLockHolder, workerCropStep, workerCropUser, activeConns,
                    connLockHolder, workerConnStep, workerConnUser, resetPresent,
@@ -196,17 +208,18 @@ ChangePasswordBump(u) ==
                    mcpCacheValid, mcpCacheAt, readScopeMutated, deviceKeyLeaked,
                    revokedMcpAccepted>>
 
-\* SmartPot-API/internal/users/service.go:116-138 y jwt.go:209-219 (DeleteAccount -> ForgetUser)
+\* SmartPot-API/internal/users/service.go:116-138 y jwt.go:277-284 (DeleteAccount borra users + ForgetUser)
 DeleteAccount(u) ==
     /\ mode \in {"SESSION_RESET", "MCP"}
     /\ u = AnyUser
+    /\ dbAvailable
     /\ userAlive[u]
     /\ userAlive' = [userAlive EXCEPT ![u] = FALSE]
     /\ dbUserVer' = [dbUserVer EXCEPT ![u] = -1]
     /\ cacheUserVer' = [cacheUserVer EXCEPT ![u] = -1]
     \* Borrado en cascada de conexiones (SmartPot-API/cmd/api/main.go:164)
     /\ mcpTokenActive' = [t \in McpTokens |-> IF mcpTokenOwner[t] = u THEN FALSE ELSE mcpTokenActive[t]]
-    /\ UNCHANGED <<mode, clock, dbRevokedJti, cacheRevokedJti, issuedJwts,
+    /\ UNCHANGED <<mode, clock, dbAvailable, dbRevokedJti, cacheRevokedJti, issuedJwts,
                    badJwtAccepted, validJwtRejected, totalCrops, virtualCrops,
                    cropLockHolder, workerCropStep, workerCropUser, activeConns,
                    connLockHolder, workerConnStep, workerConnUser, resetPresent,
@@ -219,7 +232,7 @@ ValkeyRestartOrEvict ==
     /\ (cacheRevokedJti /= {} \/ \E u \in Users : cacheUserVer[u] /= -2)
     /\ cacheUserVer' = [u \in Users |-> -2]
     /\ cacheRevokedJti' = {}
-    /\ UNCHANGED <<mode, clock, userAlive, dbUserVer, dbRevokedJti, issuedJwts,
+    /\ UNCHANGED <<mode, clock, userAlive, dbAvailable, dbUserVer, dbRevokedJti, issuedJwts,
                    badJwtAccepted, validJwtRejected, totalCrops, virtualCrops,
                    cropLockHolder, workerCropStep, workerCropUser, activeConns,
                    connLockHolder, workerConnStep, workerConnUser, resetPresent,
@@ -227,13 +240,27 @@ ValkeyRestartOrEvict ==
                    mcpCacheValid, mcpCacheAt, readScopeMutated, deviceKeyLeaked,
                    revokedMcpAccepted>>
 
+\* Caída o recuperación transitoria de PostgreSQL para verificar rechazo fail-closed (H8)
+ToggleDbOutage ==
+    /\ mode = "SESSION_RESET"
+    /\ issuedJwts /= {}
+    /\ dbAvailable' = ~dbAvailable
+    /\ UNCHANGED <<mode, clock, userAlive, dbUserVer, dbRevokedJti, cacheUserVer,
+                   cacheRevokedJti, issuedJwts, badJwtAccepted, validJwtRejected,
+                   totalCrops, virtualCrops, cropLockHolder, workerCropStep,
+                   workerCropUser, activeConns, connLockHolder, workerConnStep,
+                   workerConnUser, resetPresent, resetConsumedCount, mcpTokenOwner,
+                   mcpTokenScope, mcpTokenActive, mcpCacheValid, mcpCacheAt,
+                   readScopeMutated, deviceKeyLeaked, revokedMcpAccepted>>
+
 \* SmartPot-API/internal/storage/postgres/authtokens.go:30-35 (DELETE ... RETURNING atómico)
 ConsumeResetTokenAtomic(r) ==
     /\ mode = "SESSION_RESET"
+    /\ dbAvailable
     /\ resetPresent[r]
     /\ resetPresent' = [resetPresent EXCEPT ![r] = FALSE]
     /\ resetConsumedCount' = [resetConsumedCount EXCEPT ![r] = @ + 1]
-    /\ UNCHANGED <<mode, clock, userAlive, dbUserVer, dbRevokedJti, cacheUserVer,
+    /\ UNCHANGED <<mode, clock, userAlive, dbAvailable, dbUserVer, dbRevokedJti, cacheUserVer,
                    cacheRevokedJti, issuedJwts, badJwtAccepted, validJwtRejected,
                    totalCrops, virtualCrops, cropLockHolder, workerCropStep,
                    workerCropUser, activeConns, connLockHolder, workerConnStep,
@@ -257,7 +284,7 @@ CropQuotaAcquireAndCheck(w, u, kind) ==
     /\ cropLockHolder' = [cropLockHolder EXCEPT ![u] = w]
     /\ workerCropStep' = [workerCropStep EXCEPT ![w] = IF kind = "VIRTUAL" THEN "CHECKED_VIRTUAL" ELSE "CHECKED_REAL"]
     /\ workerCropUser' = [workerCropUser EXCEPT ![w] = u]
-    /\ UNCHANGED <<mode, clock, userAlive, dbUserVer, dbRevokedJti, cacheUserVer,
+    /\ UNCHANGED <<mode, clock, userAlive, dbAvailable, dbUserVer, dbRevokedJti, cacheUserVer,
                    cacheRevokedJti, issuedJwts, badJwtAccepted, validJwtRejected,
                    totalCrops, virtualCrops, activeConns, connLockHolder,
                    workerConnStep, workerConnUser, resetPresent, resetConsumedCount,
@@ -273,7 +300,7 @@ CropQuotaCommit(w) ==
        /\ virtualCrops' = [virtualCrops EXCEPT ![u] = IF workerCropStep[w] = "CHECKED_VIRTUAL" THEN @ + 1 ELSE @]
        /\ cropLockHolder' = [cropLockHolder EXCEPT ![u] = "NONE"]
        /\ workerCropStep' = [workerCropStep EXCEPT ![w] = "IDLE"]
-    /\ UNCHANGED <<mode, clock, userAlive, dbUserVer, dbRevokedJti, cacheUserVer,
+    /\ UNCHANGED <<mode, clock, userAlive, dbAvailable, dbUserVer, dbRevokedJti, cacheUserVer,
                    cacheRevokedJti, issuedJwts, badJwtAccepted, validJwtRejected,
                    workerCropUser, activeConns, connLockHolder, workerConnStep,
                    workerConnUser, resetPresent, resetConsumedCount, mcpTokenOwner,
@@ -291,7 +318,7 @@ ConnQuotaAcquireAndCheck(w, u) ==
     /\ connLockHolder' = [connLockHolder EXCEPT ![u] = w]
     /\ workerConnStep' = [workerConnStep EXCEPT ![w] = "CHECKED"]
     /\ workerConnUser' = [workerConnUser EXCEPT ![w] = u]
-    /\ UNCHANGED <<mode, clock, userAlive, dbUserVer, dbRevokedJti, cacheUserVer,
+    /\ UNCHANGED <<mode, clock, userAlive, dbAvailable, dbUserVer, dbRevokedJti, cacheUserVer,
                    cacheRevokedJti, issuedJwts, badJwtAccepted, validJwtRejected,
                    totalCrops, virtualCrops, cropLockHolder, workerCropStep,
                    workerCropUser, activeConns, resetPresent, resetConsumedCount,
@@ -305,7 +332,7 @@ ConnQuotaCommit(w) ==
        /\ activeConns' = [activeConns EXCEPT ![u] = @ + 1]
        /\ connLockHolder' = [connLockHolder EXCEPT ![u] = "NONE"]
        /\ workerConnStep' = [workerConnStep EXCEPT ![w] = "IDLE"]
-    /\ UNCHANGED <<mode, clock, userAlive, dbUserVer, dbRevokedJti, cacheUserVer,
+    /\ UNCHANGED <<mode, clock, userAlive, dbAvailable, dbUserVer, dbRevokedJti, cacheUserVer,
                    cacheRevokedJti, issuedJwts, badJwtAccepted, validJwtRejected,
                    totalCrops, virtualCrops, cropLockHolder, workerCropStep,
                    workerCropUser, workerConnUser, resetPresent, resetConsumedCount,
@@ -321,7 +348,7 @@ RevokeMcpToken(t) ==
     /\ mode = "MCP"
     /\ mcpTokenActive[t]
     /\ mcpTokenActive' = [mcpTokenActive EXCEPT ![t] = FALSE]
-    /\ UNCHANGED <<mode, clock, userAlive, dbUserVer, dbRevokedJti, cacheUserVer,
+    /\ UNCHANGED <<mode, clock, userAlive, dbAvailable, dbUserVer, dbRevokedJti, cacheUserVer,
                    cacheRevokedJti, issuedJwts, badJwtAccepted, validJwtRejected,
                    totalCrops, virtualCrops, cropLockHolder, workerCropStep,
                    workerCropUser, activeConns, connLockHolder, workerConnStep,
@@ -355,7 +382,7 @@ McpRequest(t, kind) ==
        /\ readScopeMutated' = (readScopeMutated \/ (middlewareAllows /\ apiAllowsAuth /\ apiAllowsScope /\ kind = "MUTATE" /\ mcpTokenScope[t] = "READ"))
        /\ deviceKeyLeaked' = (deviceKeyLeaked \/ (middlewareAllows /\ apiAllowsAuth /\ apiAllowsScope /\ kind = "DEVICE_KEY"))
        /\ revokedMcpAccepted' = (revokedMcpAccepted \/ (~mcpTokenActive[t] /\ middlewareAllows /\ (apiAllowsAuth \/ ~cacheFresh)))
-    /\ UNCHANGED <<mode, clock, userAlive, dbUserVer, dbRevokedJti, cacheUserVer,
+    /\ UNCHANGED <<mode, clock, userAlive, dbAvailable, dbUserVer, dbRevokedJti, cacheUserVer,
                    cacheRevokedJti, issuedJwts, badJwtAccepted, validJwtRejected,
                    totalCrops, virtualCrops, cropLockHolder, workerCropStep,
                    workerCropUser, activeConns, connLockHolder, workerConnStep,
@@ -367,7 +394,7 @@ AdvanceClock ==
     /\ mode = "MCP"
     /\ clock < MaxTime
     /\ clock' = clock + 1
-    /\ UNCHANGED <<mode, userAlive, dbUserVer, dbRevokedJti, cacheUserVer,
+    /\ UNCHANGED <<mode, userAlive, dbAvailable, dbUserVer, dbRevokedJti, cacheUserVer,
                    cacheRevokedJti, issuedJwts, badJwtAccepted, validJwtRejected,
                    totalCrops, virtualCrops, cropLockHolder, workerCropStep,
                    workerCropUser, activeConns, connLockHolder, workerConnStep,
@@ -391,6 +418,7 @@ Next ==
     \/ \E u \in Users : ChangePasswordBump(u)
     \/ \E u \in Users : DeleteAccount(u)
     \/ ValkeyRestartOrEvict
+    \/ ToggleDbOutage
     \/ \E r \in ResetTokens : ConsumeResetTokenAtomic(r)
     \/ \E w \in Workers, u \in Users, kind \in CropKinds : CropQuotaAcquireAndCheck(w, u, kind)
     \/ \E w \in Workers : CropQuotaCommit(w)
@@ -411,6 +439,7 @@ TypeOK ==
     /\ mode \in Modes
     /\ clock \in 0..MaxTime
     /\ userAlive \in [Users -> BOOLEAN]
+    /\ dbAvailable \in BOOLEAN
     /\ dbUserVer \in [Users -> -1..MaxVer]
     /\ totalCrops \in [Users -> 0..(MaxCrops + 2)]
     /\ virtualCrops \in [Users -> 0..(MaxVirtual + 2)]
@@ -434,10 +463,10 @@ ConnectionQuotaNeverExceeded ==
 PasswordResetTokenSingleUse ==
     \A r \in ResetTokens : resetConsumedCount[r] <= 1
 
-\* H8-A: Ningún JWT revocado, de versión vieja o de cuenta borrada es aceptado (incluso tras reinicio de Valkey).
+\* H8-A: Ningún JWT revocado, de versión vieja o de cuenta borrada es aceptado (incluso tras reinicio de Valkey o caída de DB).
 RevokedOrBumpedOrDeletedJwtRejected == ~badJwtAccepted
 
-\* H8-B: Ningún JWT vigente y no revocado es rechazado por error tras reinicio o desalojo de Valkey.
+\* H8-B: Ningún JWT vigente y no revocado es rechazado por error tras reinicio o desalojo de Valkey cuando DB está operativa.
 ValidCurrentJwtNotFalselyRejected == ~validJwtRejected
 
 \* H11: Una conexión con alcance READ nunca muta estado.

@@ -23,7 +23,7 @@ ResetApplyAndDelete(w, r) ==
     /\ resetReadBy' = [resetReadBy EXCEPT ![w] = FALSE]
     /\ resetPresent' = [resetPresent EXCEPT ![r] = FALSE]
     /\ resetConsumedCount' = [resetConsumedCount EXCEPT ![r] = @ + 1]
-    /\ UNCHANGED <<mode, clock, userAlive, dbUserVer, dbRevokedJti, cacheUserVer, cacheRevokedJti,
+    /\ UNCHANGED <<mode, clock, userAlive, dbAvailable, dbUserVer, dbRevokedJti, cacheUserVer, cacheRevokedJti,
                    issuedJwts, badJwtAccepted, validJwtRejected, totalCrops, virtualCrops,
                    cropLockHolder, workerCropStep, workerCropUser, activeConns, connLockHolder,
                    workerConnStep, workerConnUser, mcpTokenOwner, mcpTokenScope, mcpTokenActive,

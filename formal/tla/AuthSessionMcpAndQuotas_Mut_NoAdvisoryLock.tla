@@ -13,7 +13,7 @@ CropQuotaNoLockCheck(w, u, kind) ==
     /\ (kind = "VIRTUAL" => virtualCrops[u] < MaxVirtual)
     /\ workerCropStep' = [workerCropStep EXCEPT ![w] = IF kind = "VIRTUAL" THEN "CHECKED_VIRTUAL" ELSE "CHECKED_REAL"]
     /\ workerCropUser' = [workerCropUser EXCEPT ![w] = u]
-    /\ UNCHANGED <<mode, clock, userAlive, dbUserVer, dbRevokedJti, cacheUserVer, cacheRevokedJti,
+    /\ UNCHANGED <<mode, clock, userAlive, dbAvailable, dbUserVer, dbRevokedJti, cacheUserVer, cacheRevokedJti,
                    issuedJwts, badJwtAccepted, validJwtRejected, totalCrops, virtualCrops,
                    cropLockHolder, activeConns, connLockHolder, workerConnStep, workerConnUser,
                    resetPresent, resetConsumedCount, mcpTokenOwner, mcpTokenScope,

@@ -23,7 +23,7 @@ StepMatches(ev) ==
                    /\ tok.jti = ev.jti
                    /\ tok.user = ev.user
                    /\ ValidateJwt(tok)
-                   /\ JwtShouldBeValid(tok) = ev.expectedValid
+                   /\ (dbAvailable /\ JwtShouldBeValid(tok)) = ev.expectedValid
       [] ev.action = "LogoutRevokeJwt" ->
             /\ \E tok \in issuedJwts :
                    /\ tok.jti = ev.jti
@@ -34,6 +34,8 @@ StepMatches(ev) ==
             /\ DeleteAccount(ev.user)
       [] ev.action = "ValkeyRestartOrEvict" ->
             /\ ValkeyRestartOrEvict
+      [] ev.action = "ToggleDbOutage" ->
+            /\ ToggleDbOutage
       [] ev.action = "ConsumeResetTokenAtomic" ->
             /\ ConsumeResetTokenAtomic(ev.token)
       [] ev.action = "CropQuotaAcquireAndCheck" ->

@@ -18,7 +18,7 @@ ValidateJwtCacheOnly(tok) ==
        IN
        /\ badJwtAccepted' = (badJwtAccepted \/ (accepted /\ ~expected))
        /\ validJwtRejected' = (validJwtRejected \/ (~accepted /\ expected))
-    /\ UNCHANGED <<mode, clock, userAlive, dbUserVer, dbRevokedJti, cacheUserVer, cacheRevokedJti,
+    /\ UNCHANGED <<mode, clock, userAlive, dbAvailable, dbUserVer, dbRevokedJti, cacheUserVer, cacheRevokedJti,
                    issuedJwts, totalCrops, virtualCrops, cropLockHolder,
                    workerCropStep, workerCropUser, activeConns, connLockHolder,
                    workerConnStep, workerConnUser, resetPresent, resetConsumedCount,

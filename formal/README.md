@@ -8,7 +8,7 @@
 
 ## English
 
-This directory holds the four service-level TLA+ specifications owned by `SmartPot-API`, their 13 negative mutation models (proving invariant non-vacuity), and their 4 trace-validation specs (`*_Trace.tla`):
+This directory holds the four service-level TLA+ specifications owned by `SmartPot-API`, their 14 negative mutation models (proving invariant non-vacuity), and their 4 trace-validation specs (`*_Trace.tla`):
 
 - `tla/CyberPhysicalCommandLoop.tla`: Command lifecycle (`internal/commands/service.go`, `internal/storage/postgres/commands.go`), monotonic late-ACK reconciliation (`H1`), critical actuator 3600 s cap (`H2`), `AckHistory` QoS 1 deduplication (`H3`), and in-flight liveness (`H4`).
 - `tla/MqttAuthnKeyRotationAndEviction.tla`: Delegated EMQX authn (`internal/mqtt/authn.go`), HMAC cache generation fence (`H5`), paginated EMQX kick (`H6`), stale capabilities on LWT and ordered Gateway shard drain (`H7`).
@@ -37,7 +37,7 @@ python ../.github/tools/formal/run_tlc.py \
 
 ## Español
 
-Este directorio contiene las cuatro especificaciones TLA+ propiedad de `SmartPot-API`, sus 13 mutaciones negativas (que prueban la no vacuidad de los invariantes) y sus 4 especificaciones de validación de trazas (`*_Trace.tla`):
+Este directorio contiene las cuatro especificaciones TLA+ propiedad de `SmartPot-API`, sus 14 mutaciones negativas (que prueban la no vacuidad de los invariantes) y sus 4 especificaciones de validación de trazas (`*_Trace.tla`):
 
 - `tla/CyberPhysicalCommandLoop.tla`: Ciclo de vida de comandos (`internal/commands/service.go`, `internal/storage/postgres/commands.go`), reconciliación monótona de ACK tardío (`H1`), tope de 3600 s en actuadores críticos (`H2`), deduplicación QoS 1 en `AckHistory` (`H3`) y vivacidad en vuelo (`H4`).
 - `tla/MqttAuthnKeyRotationAndEviction.tla`: Autenticación delegada EMQX (`internal/mqtt/authn.go`), barrera de generación en caché HMAC (`H5`), expulsión paginada en EMQX (`H6`), capacidades obsoletas en LWT y drenado ordenado de shards en Gateway (`H7`).
