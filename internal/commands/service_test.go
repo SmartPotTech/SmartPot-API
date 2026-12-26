@@ -97,6 +97,9 @@ func (r *fakeCommandRepo) ListByCrops(context.Context, []primitive.ObjectID, int
 func (r *fakeCommandRepo) CountByCropsSince(context.Context, []primitive.ObjectID, time.Time) (int64, error) {
 	return 0, nil
 }
+func (r *fakeCommandRepo) CountRecentAgentActivations(context.Context, primitive.ObjectID, actuators.Type, time.Time) (int64, error) {
+	return 0, nil
+}
 func (r *fakeCommandRepo) FindByIDAndCrop(_ context.Context, id, cropID primitive.ObjectID) (*Command, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -135,9 +138,11 @@ func (f fakeCrops) List(context.Context, string) ([]crops.Crop, error) {
 }
 
 type fakeActuators struct {
-	actuator *actuators.Actuator
-	err      error
-	updates  int
+	actuator   *actuators.Actuator
+	err        error
+	updates    int
+	lastActive bool
+	lastUntil  *time.Time
 }
 
 func (f *fakeActuators) GetForCrop(context.Context, string, string) (*actuators.Actuator, error) {
@@ -146,7 +151,15 @@ func (f *fakeActuators) GetForCrop(context.Context, string, string) (*actuators.
 func (f *fakeActuators) FindByType(context.Context, string, actuators.Type) (*actuators.Actuator, error) {
 	return f.actuator, f.err
 }
-func (f *fakeActuators) UpdateState(context.Context, string, bool, *time.Time) { f.updates++ }
+func (f *fakeActuators) UpdateState(_ context.Context, _ string, active bool, runningUntil *time.Time) {
+	f.updates++
+	f.lastActive = active
+	f.lastUntil = runningUntil
+	if f.actuator != nil {
+		f.actuator.Active = active
+		f.actuator.RunningUntil = runningUntil
+	}
+}
 
 type fakeNotifier struct{ calls int }
 
@@ -318,5 +331,94 @@ func TestBulkCommandValidationRejectsExplicitEmptyCropIDs(t *testing.T) {
 		Action:       &action,
 	}).Validate(); fields["cropIds"] == "" {
 		t.Fatalf("explicit empty cropIds slice should fail validation, got %v", fields)
+	}
+}
+
+func TestRequestFromAgentActivatesOffAndDeactivatesRunning(t *testing.T) {
+	now := time.Unix(1_700_000_000, 0)
+	repo := newFakeCommandRepo()
+	_, actuator, crop := testCommand()
+	actuator.Active = false
+	actuator.RunningUntil = nil
+	pub := &fakePublisher{enabled: true, ok: true}
+	svc := NewService(repo, fakeCrops{crop: crop}, &fakeActuators{actuator: actuator}, &fakeNotifier{},
+		func() time.Time { return now }, time.Minute)
+	svc.SetPublisher(pub)
+
+	// Con el actuador apagado, ACTIVATE debe enviarse y DEACTIVATE omitirse (H1b).
+	dur := 15
+	cmd, ok := svc.RequestFromAgent(context.Background(), crop, actuators.WaterPump, Activate, &dur, "dry")
+	if !ok || cmd == nil || cmd.Status != StatusSent {
+		t.Fatalf("agent ACTIVATE on idle actuator should dispatch, got ok=%v cmd=%+v", ok, cmd)
+	}
+	if _, ok := svc.RequestFromAgent(context.Background(), crop, actuators.WaterPump, Deactivate, nil, "idle"); ok {
+		t.Fatal("agent DEACTIVATE on idle actuator must be skipped")
+	}
+
+	// Con el actuador encendido, DEACTIVATE debe enviarse y ACTIVATE omitirse.
+	until := now.Add(5 * time.Minute)
+	actuator.RunningUntil = &until
+	if _, ok := svc.RequestFromAgent(context.Background(), crop, actuators.WaterPump, Activate, &dur, "dup"); ok {
+		t.Fatal("agent ACTIVATE on running actuator must be skipped")
+	}
+	cmd, ok = svc.RequestFromAgent(context.Background(), crop, actuators.WaterPump, Deactivate, nil, "stop")
+	if !ok || cmd == nil || cmd.Status != StatusSent {
+		t.Fatalf("agent DEACTIVATE on running actuator should dispatch, got ok=%v cmd=%+v", ok, cmd)
+	}
+}
+
+func TestAcknowledgeReconcilesLateExpiredActivationMonotonically(t *testing.T) {
+	now := time.Unix(1_700_000_000, 0)
+	repo := newFakeCommandRepo()
+	cmd1, actuator, crop := testCommand()
+	shortDur := 10
+	cmd1.DurationSeconds = &shortDur
+	cmd1.Status = StatusExpired
+	repo.commands[cmd1.ID.Hex()] = cmd1
+
+	actSvc := &fakeActuators{actuator: actuator}
+	svc := NewService(repo, fakeCrops{crop: crop}, actSvc, &fakeNotifier{},
+		func() time.Time { return now }, time.Minute)
+
+	// 1. ACK EXECUTED tardío de un ACTIVATE ya EXPIRED: mantiene EXPIRED (inmutable) y reconcilia el actuador (H1).
+	svc.Acknowledge(context.Background(), crop.HexID(), AckMessage{ID: cmd1.ID.Hex(), Status: "EXECUTED"})
+	if got := repo.commands[cmd1.ID.Hex()].Status; got != StatusExpired {
+		t.Fatalf("expired command status must stay immutable, got %s", got)
+	}
+	if !actuator.IsRunning(now) || actuator.RunningUntil == nil || !actuator.RunningUntil.Equal(now.Add(10*time.Second)) {
+		t.Fatalf("late EXECUTED ACK must mark actuator running until +10s, got active=%v until=%v",
+			actuator.Active, actuator.RunningUntil)
+	}
+
+	// 2. Un duplicado tardío de corta duración nunca debe acortar una activación posterior más larga (traza TLC de 15 pasos).
+	longerUntil := now.Add(3600 * time.Second)
+	actuator.RunningUntil = &longerUntil
+	prevUpdates := actSvc.updates
+	svc.Acknowledge(context.Background(), crop.HexID(), AckMessage{ID: cmd1.ID.Hex(), Status: "EXECUTED"})
+	if actSvc.updates != prevUpdates || !actuator.RunningUntil.Equal(longerUntil) {
+		t.Fatalf("stale shorter late ACK must not shorten running_until, got %v (updates=%d)",
+			actuator.RunningUntil, actSvc.updates)
+	}
+}
+
+func TestAcknowledgeCapsCriticalActuatorWithoutDurationTo3600s(t *testing.T) {
+	now := time.Unix(1_700_000_000, 0)
+	repo := newFakeCommandRepo()
+	cmd, actuator, crop := testCommand()
+	cmd.DurationSeconds = nil
+	cmd.Status = StatusSent
+	repo.commands[cmd.ID.Hex()] = cmd
+
+	actSvc := &fakeActuators{actuator: actuator}
+	svc := NewService(repo, fakeCrops{crop: crop}, actSvc, &fakeNotifier{},
+		func() time.Time { return now }, time.Minute)
+
+	// La bomba sin duración se acota a 3600 s en firmware (safety.rs); la API debe reflejar el mismo límite (H2).
+	svc.Acknowledge(context.Background(), crop.HexID(), AckMessage{ID: cmd.ID.Hex(), Status: "EXECUTED"})
+	if actuator.Active {
+		t.Fatal("critical actuator with nil duration must not stay active=true indefinitely")
+	}
+	if actuator.RunningUntil == nil || !actuator.RunningUntil.Equal(now.Add(3600*time.Second)) {
+		t.Fatalf("critical actuator with nil duration must cap running_until to +3600s, got %v", actuator.RunningUntil)
 	}
 }

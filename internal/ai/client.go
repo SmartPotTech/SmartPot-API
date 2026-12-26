@@ -241,12 +241,13 @@ type learningResponse struct {
 }
 
 // Learn envía un lote de lecturas reales para el aprendizaje continuo.
+// No comparte el breaker de inferencia: un 503 del Trainer no debe cortar Insights ni Fleet.
 func (c *Client) Learn(ctx context.Context, batch LearningBatch) error {
 	if err := c.requireEnabled(); err != nil {
 		return err
 	}
 	var resp learningResponse
-	if err := c.do(ctx, http.MethodPost, "/v1/learning/readings", batch, &resp); err != nil {
+	if err := c.doRawWithRetry(ctx, http.MethodPost, "/v1/learning/readings", batch, &resp); err != nil {
 		return err
 	}
 	if resp.Received > 0 && resp.Stored == 0 {
@@ -255,22 +256,22 @@ func (c *Client) Learn(ctx context.Context, batch LearningBatch) error {
 	return nil
 }
 
-// Forget borra del aprendizaje las lecturas de un cultivo eliminado (best-effort).
+// Forget borra del aprendizaje las lecturas de un cultivo eliminado (best-effort, aislado del breaker).
 func (c *Client) Forget(ctx context.Context, cropID string) {
 	if !c.enabled {
 		return
 	}
-	if err := c.do(ctx, http.MethodDelete, "/v1/learning/crops/"+cropID, nil, nil); err != nil {
+	if err := c.doRawWithRetry(ctx, http.MethodDelete, "/v1/learning/crops/"+cropID, nil, nil); err != nil {
 		slog.Warn("could not forget crop readings in AI service", "cropId", cropID, "err", err)
 	}
 }
 
-// LearningStatusJSON devuelve lo aprendido (agregado por especie), cacheado 1 min y protegido contra Cache Stampede.
+// LearningStatusJSON devuelve lo aprendido (agregado por especie), cacheado y aislado del breaker de inferencia.
 func (c *Client) LearningStatusJSON(ctx context.Context) (string, error) {
 	if err := c.requireEnabled(); err != nil {
 		return "", err
 	}
-	return c.cachedGet(ctx, "ai:learning-status", "/v1/learning/status", learningTTL)
+	return c.cachedGetWithPolicy(ctx, "ai:learning-status", "/v1/learning/status", learningTTL, false)
 }
 
 // CropProfilesJSON devuelve los rangos óptimos por especie, cacheados 1 h y protegidos contra Cache Stampede.
@@ -278,7 +279,7 @@ func (c *Client) CropProfilesJSON(ctx context.Context) (string, error) {
 	if err := c.requireEnabled(); err != nil {
 		return "", err
 	}
-	return c.cachedGet(ctx, "ai:crop-profiles", "/v1/crop-profiles", profilesTTL)
+	return c.cachedGetWithPolicy(ctx, "ai:crop-profiles", "/v1/crop-profiles", profilesTTL, true)
 }
 
 // IsHealthy prueba el transporte activo y cachea el resultado con TTL distinto
@@ -316,6 +317,10 @@ func (c *Client) probeHealth() bool {
 }
 
 func (c *Client) cachedGet(ctx context.Context, key, path string, ttl time.Duration) (string, error) {
+	return c.cachedGetWithPolicy(ctx, key, path, ttl, true)
+}
+
+func (c *Client) cachedGetWithPolicy(ctx context.Context, key, path string, ttl time.Duration, useBreaker bool) (string, error) {
 	if cached, ok := c.cache.Get(key); ok {
 		return cached, nil
 	}
@@ -332,7 +337,13 @@ func (c *Client) cachedGet(ctx context.Context, key, path string, ttl time.Durat
 		}
 		opCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), opTimeout)
 		defer cancel()
-		body, err := c.getRaw(opCtx, path)
+		var body string
+		var err error
+		if useBreaker {
+			body, err = c.getRaw(opCtx, path)
+		} else {
+			err = c.doRawWithRetry(opCtx, http.MethodGet, path, nil, &body)
+		}
 		if err != nil {
 			return "", err
 		}

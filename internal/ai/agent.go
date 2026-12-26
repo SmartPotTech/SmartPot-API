@@ -142,11 +142,17 @@ func (a *AutomationAgent) act(ctx context.Context, crop *crops.Crop, insight *In
 			continue
 		}
 
-		// Presupuesto de seguridad diario para dosificadores químicos (máx. 3 dosis automáticas cada 24 horas).
-		// El riego (bomba de agua) y la ventilación (extractor/ventilador) no se ven afectados por este límite.
+		// Presupuesto de seguridad diario para dosificadores químicos respaldado en PostgreSQL (máx. 3 dosis / 24 h):
+		// sobrevive reinicios de Valkey y no consume cupo si el despacho se rechaza (H13).
 		if isChemicalDoser(actuatorType) && commandAction == commands.Activate {
-			budgetKey := "agent:chemical-budget:" + crop.HexID() + ":" + string(actuatorType)
-			if doses := a.cache.Increment(budgetKey, dailyChemicalWindow); doses > dailyChemicalLimit {
+			doses, err := a.commands.RecentAgentActivations(ctx, crop.HexID(), actuatorType, dailyChemicalWindow)
+			if err != nil {
+				slog.Warn("could not verify daily chemical dosage budget; failing closed",
+					"cropId", crop.HexID(), "actuator", actuatorType, "err", err)
+				a.cache.Delete(cooldownKey)
+				continue
+			}
+			if doses >= dailyChemicalLimit {
 				slog.Warn("daily automatic dosage budget exceeded, dosage skipped",
 					"cropId", crop.HexID(), "actuator", actuatorType, "doses", doses, "max", dailyChemicalLimit)
 				_, _ = a.notifier.NotifyOnce(ctx, "agent:budget:"+crop.HexID()+":"+string(actuatorType), alertCooldown,
@@ -158,10 +164,13 @@ func (a *AutomationAgent) act(ctx context.Context, crop *crops.Crop, insight *In
 		}
 
 		cmd, ok := a.commands.RequestFromAgent(ctx, crop, actuatorType, commandAction, action.DurationSeconds, action.Reason)
-		if ok && cmd != nil {
-			_, _ = a.notifier.NotifyOnce(ctx, "agent:"+crop.HexID(), agentNoticeCd, crop.OwnerID.Hex(), crop.HexID(),
-				notifications.TypeAI, "The assistant acted on "+crop.Name, action.Reason)
+		if !ok || cmd == nil {
+			// Si el despacho no se ejecutó (broker apagado, en vuelo o sin cambio), libera el enfriamiento.
+			a.cache.Delete(cooldownKey)
+			continue
 		}
+		_, _ = a.notifier.NotifyOnce(ctx, "agent:"+crop.HexID(), agentNoticeCd, crop.OwnerID.Hex(), crop.HexID(),
+			notifications.TypeAI, "The assistant acted on "+crop.Name, action.Reason)
 	}
 }
 

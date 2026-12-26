@@ -81,7 +81,9 @@ var deny = authnResponse{Result: "deny"}
 
 const (
 	deviceKeyCachePrefix = "crop:key-hmac:"
+	deviceKeyGenPrefix   = "crop:key-gen:"
 	deviceKeyCacheTTL    = 5 * time.Minute
+	deviceKeyGenTTL      = 24 * time.Hour
 	// Cada cultivo tiene su propio cubo: una ráfaga de un dispositivo no puede
 	// bloquear la autenticación de toda la flota.
 	authnRatePerMinute = 30
@@ -116,16 +118,20 @@ func (c *AuthnController) authenticate(ctx echo.Context) error {
 		return ctx.JSON(http.StatusOK, deny)
 	}
 
-	// La caché evita ir a PostgreSQL en cada reconexión, pero solo guarda un HMAC de la clave: quien lea Valkey
-	// no obtiene credenciales de dispositivo.
+	// La caché evita ir a PostgreSQL en cada reconexión, pero solo guarda un HMAC con barrera de generación:
+	// quien lea Valkey no obtiene credenciales y una rotación concurrente nunca permite repoblar una clave vieja.
 	cacheKey := deviceKeyCachePrefix + cropID
 	presented := c.digest(req.Password)
+	genBefore := c.keyGeneration(cropID)
 	if c.cache != nil {
 		if cached, hit := c.cache.Get(cacheKey); hit {
-			if subtle.ConstantTimeCompare([]byte(cached), []byte(presented)) != 1 {
-				return ctx.JSON(http.StatusOK, deny)
+			cachedGen, cachedDigest, formatted := strings.Cut(cached, ":")
+			if formatted && cachedGen == genBefore {
+				if subtle.ConstantTimeCompare([]byte(cachedDigest), []byte(presented)) != 1 {
+					return ctx.JSON(http.StatusOK, deny)
+				}
+				return ctx.JSON(http.StatusOK, authnResponse{Result: "allow", ACL: c.deviceACL(cropID)})
 			}
-			return ctx.JSON(http.StatusOK, authnResponse{Result: "allow", ACL: c.deviceACL(cropID)})
 		}
 	}
 
@@ -143,19 +149,40 @@ func (c *AuthnController) authenticate(ctx echo.Context) error {
 		return ctx.JSON(http.StatusOK, deny)
 	}
 	if c.cache != nil {
-		c.cache.Put(cacheKey, presented, deviceKeyCacheTTL)
+		// Si la generación avanzó durante la lectura a PostgreSQL, la clave validada puede haber sido revocada.
+		if c.keyGeneration(cropID) != genBefore {
+			return ctx.JSON(http.StatusOK, deny)
+		}
+		c.cache.Put(cacheKey, genBefore+":"+presented, deviceKeyCacheTTL)
+		// Comprobación posterior a Put para purgar una carrera exacta con Invalidate.
+		if c.keyGeneration(cropID) != genBefore {
+			c.cache.Delete(cacheKey)
+			return ctx.JSON(http.StatusOK, deny)
+		}
 	}
 	return ctx.JSON(http.StatusOK, authnResponse{Result: "allow", ACL: c.deviceACL(crop.HexID())})
 }
 
-// Invalidate invalida la clave del dispositivo en caché (por borrado o rotación).
+// Invalidate invalida la clave del dispositivo en caché (por borrado o rotación) avanzando su generación.
 func (c *AuthnController) Invalidate(cropID string) {
 	if c.cache == nil {
 		return
 	}
 	if oid, ok := objectid.Parse(strings.TrimSpace(cropID)); ok {
-		c.cache.Delete(deviceKeyCachePrefix + oid.Hex())
+		hexID := oid.Hex()
+		c.cache.Increment(deviceKeyGenPrefix+hexID, deviceKeyGenTTL)
+		c.cache.Delete(deviceKeyCachePrefix + hexID)
 	}
+}
+
+func (c *AuthnController) keyGeneration(cropID string) string {
+	if c.cache == nil {
+		return "0"
+	}
+	if gen, ok := c.cache.Get(deviceKeyGenPrefix + cropID); ok && gen != "" {
+		return gen
+	}
+	return "0"
 }
 
 // digest es el HMAC-SHA256 de la clave presentada, con el secreto compartido con el broker como llave.

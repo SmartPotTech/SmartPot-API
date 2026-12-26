@@ -224,3 +224,96 @@ func TestCachedGetFallsBackToStaleAndIsolatesLeaderCancel(t *testing.T) {
 		t.Fatalf("expected stale fallback, got body=%q err=%v", staleBody, err)
 	}
 }
+
+func TestCircuitBreakerHalfOpenPanicDoesNotWedgeBreaker(t *testing.T) {
+	now := time.Unix(1_700_000_000, 0)
+	cb := NewCircuitBreaker(1, 5*time.Second, func() time.Time { return now })
+
+	_ = cb.Execute(func() error { return errors.New("down") })
+	if cb.State() != StateOpen {
+		t.Fatalf("expected OPEN, got %s", cb.State())
+	}
+
+	// Entrar en HALF-OPEN y provocar un pánico dentro de la sonda (H12).
+	now = now.Add(6 * time.Second)
+	panicked := false
+	func() {
+		defer func() {
+			if recover() != nil {
+				panicked = true
+			}
+		}()
+		_ = cb.Execute(func() error { panic("probe panic") })
+	}()
+	if !panicked {
+		t.Fatal("expected panic to propagate")
+	}
+	if cb.State() != StateOpen {
+		t.Fatalf("panic in HALF-OPEN must reopen the breaker instead of wedging HALF-OPEN, got %s", cb.State())
+	}
+
+	// Tras otro enfriamiento, una nueva sonda debe poder cerrar el circuito.
+	now = now.Add(6 * time.Second)
+	if err := cb.Execute(func() error { return nil }); err != nil {
+		t.Fatalf("breaker stayed wedged after HALF-OPEN panic: %v", err)
+	}
+	if cb.State() != StateClosed {
+		t.Fatalf("expected CLOSED after recovery probe, got %s", cb.State())
+	}
+}
+
+func TestCircuitBreakerStaleClosedSuccessCannotCloseOpenCircuit(t *testing.T) {
+	now := time.Unix(1_700_000_000, 0)
+	cb := NewCircuitBreaker(2, 10*time.Second, func() time.Time { return now })
+
+	// 1 fallo previo (umbral = 2).
+	_ = cb.Execute(func() error { return errors.New("fail-1") })
+
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	done := make(chan error, 1)
+	go func() {
+		done <- cb.Execute(func() error {
+			close(entered)
+			<-release
+			return nil
+		})
+	}()
+	<-entered
+
+	// Mientras la llamada B sigue en vuelo, la llamada A falla y abre el circuito (H12).
+	_ = cb.Execute(func() error { return errors.New("fail-2") })
+	if cb.State() != StateOpen {
+		t.Fatalf("expected OPEN after second failure, got %s", cb.State())
+	}
+
+	// Al terminar con éxito la llamada B rezagada, el circuito debe seguir OPEN.
+	close(release)
+	if err := <-done; err != nil {
+		t.Fatalf("stale call returned unexpected error: %v", err)
+	}
+	if cb.State() != StateOpen {
+		t.Fatalf("stale CLOSED success closed an OPEN circuit; state=%s", cb.State())
+	}
+}
+
+func TestLearning503DoesNotTripInferenceCircuitBreaker(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	defer srv.Close()
+
+	client := NewClient(config.AI{Enabled: true, BaseURL: srv.URL, Token: "token", Timeout: 2 * time.Second},
+		cache.NewStore(nil), time.Now)
+	batch := LearningBatch{Readings: []LearningReading{{CropID: primitive.NewObjectID().Hex(), CropType: "LETTUCE"}}}
+
+	// Múltiples 503 del Trainer nunca deben abrir el breaker de inferencia (H15/Learning503).
+	for i := 0; i < 6; i++ {
+		_ = client.Learn(context.Background(), batch)
+		client.Forget(context.Background(), primitive.NewObjectID().Hex())
+		_, _ = client.LearningStatusJSON(context.Background())
+	}
+	if state := client.CircuitState(); state != StateClosed {
+		t.Fatalf("learning 503 responses must not trip inference breaker, got %s", state)
+	}
+}

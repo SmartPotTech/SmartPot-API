@@ -16,7 +16,11 @@ import (
 	"go.mongodb.org/mongo-driver/bson/primitive"
 )
 
-const failureNoticeCooldown = 15 * time.Minute
+const (
+	failureNoticeCooldown = 15 * time.Minute
+	// Tope físico de los actuadores críticos (alineado con SmartPot-IoT/src/safety.rs).
+	criticalActuatorMaxDuration = 3600 * time.Second
+)
 
 // Publisher publica las órdenes en el broker (lo implementa el gateway MQTT).
 type Publisher interface {
@@ -114,7 +118,7 @@ func (s *Service) RequestFromAgent(ctx context.Context, crop *crops.Crop, t actu
 		return nil, false
 	}
 	running := actuator.IsRunning(s.clock())
-	if (action == Deactivate) == running { // DEACTIVATE requiere que esté corriendo; ACTIVATE, que no
+	if (action == Deactivate) != running { // DEACTIVATE requiere que esté corriendo; ACTIVATE, que no
 		return nil, false
 	}
 	cmd, err := s.create(ctx, crop, actuator, action, durationSeconds, SourceAgent, reason)
@@ -230,20 +234,66 @@ func (s *Service) Acknowledge(ctx context.Context, cropID string, ack AckMessage
 	}
 	// Transición condicional: si el barrido ya expiró la orden, el ACK no la revive.
 	cmd, won, err := s.repo.Complete(ctx, idOID, status, truncate(ack.Message), now)
-	if err != nil || !won || cmd == nil {
+	if err != nil {
+		return
+	}
+	if !won || cmd == nil {
+		// Reconciliación tardía monótona: si ExpireStale cerró un ACTIVATE antes del ACK EXECUTED,
+		// la orden permanece EXPIRED pero la base refleja el relé encendido sin acortar activaciones posteriores.
+		if existing.Status == StatusExpired && status == StatusExecuted && existing.Action == Activate {
+			s.reconcileLateActivation(ctx, existing, now)
+		}
 		return
 	}
 	if status == StatusExecuted {
-		on := cmd.Action == Activate
-		var runningUntil *time.Time
-		if on && cmd.DurationSeconds != nil {
-			until := now.Add(time.Duration(*cmd.DurationSeconds) * time.Second)
-			runningUntil = &until
-		}
-		s.actuators.UpdateState(ctx, cmd.ActuatorID.Hex(), on && cmd.DurationSeconds == nil, runningUntil)
+		active, runningUntil := targetActuatorState(cmd.ActuatorType, cmd.Action == Activate, cmd.DurationSeconds, now)
+		s.actuators.UpdateState(ctx, cmd.ActuatorID.Hex(), active, runningUntil)
 	} else {
 		s.notifyFailure(ctx, cmd, "The device could not execute the command: "+orDefault(ack.Message))
 	}
+}
+
+// RecentAgentActivations devuelve cuántas activaciones automáticas del actuador siguen activas o ejecutadas en la ventana.
+func (s *Service) RecentAgentActivations(ctx context.Context, cropID string, t actuators.Type, window time.Duration) (int64, error) {
+	oid, ok := objectid.Parse(cropID)
+	if !ok {
+		return 0, apperr.BadRequest("Invalid crop identifier")
+	}
+	return s.repo.CountRecentAgentActivations(ctx, oid, t, s.clock().Add(-window))
+}
+
+func isCriticalActuator(t actuators.Type) bool {
+	return t == actuators.WaterPump || t == actuators.Humidifier
+}
+
+func targetActuatorState(t actuators.Type, on bool, durationSeconds *int, now time.Time) (bool, *time.Time) {
+	if !on {
+		return false, nil
+	}
+	if durationSeconds != nil {
+		until := now.Add(time.Duration(*durationSeconds) * time.Second)
+		return false, &until
+	}
+	// Los actuadores críticos sin duración se acotan en firmware a 3600 s; se alinea la base para evitar deriva.
+	if isCriticalActuator(t) {
+		until := now.Add(criticalActuatorMaxDuration)
+		return false, &until
+	}
+	return true, nil
+}
+
+func (s *Service) reconcileLateActivation(ctx context.Context, cmd *Command, now time.Time) {
+	active, runningUntil := targetActuatorState(cmd.ActuatorType, true, cmd.DurationSeconds, now)
+	current, err := s.actuators.GetForCrop(ctx, cmd.CropID.Hex(), cmd.ActuatorID.Hex())
+	if err == nil && current != nil {
+		if current.Active {
+			return
+		}
+		if !active && runningUntil != nil && current.RunningUntil != nil && !runningUntil.After(*current.RunningUntil) {
+			return
+		}
+	}
+	s.actuators.UpdateState(ctx, cmd.ActuatorID.Hex(), active, runningUntil)
 }
 
 // CountSince cuenta los comandos de varios cultivos desde un instante (panel general).

@@ -170,6 +170,18 @@ func (r *CommandRepository) CountByCropsSince(ctx context.Context, cropIDs []pri
 	return n, err
 }
 
+// CountRecentAgentActivations cuenta dosis automáticas en curso o ejecutadas para el límite diario (H13).
+func (r *CommandRepository) CountRecentAgentActivations(ctx context.Context, cropID primitive.ObjectID,
+	actuatorType actuators.Type, since time.Time) (int64, error) {
+	var n int64
+	err := r.pool.QueryRow(ctx,
+		"SELECT count(*) FROM commands WHERE crop_id = $1 AND actuator_type = $2 "+
+			"AND source = 'AGENT' AND action = 'ACTIVATE' "+
+			"AND status IN ('PENDING','SENT','EXECUTED') AND created_at > $3",
+		hexOf(cropID), string(actuatorType), since).Scan(&n)
+	return n, err
+}
+
 // FindByIDAndCrop busca un comando del cultivo.
 func (r *CommandRepository) FindByIDAndCrop(ctx context.Context, id, cropID primitive.ObjectID) (*commands.Command, error) {
 	c, err := scanCommand(r.pool.QueryRow(ctx,

@@ -217,3 +217,53 @@ func TestAuthnRejectsClientIDFromAnotherCrop(t *testing.T) {
 		}
 	}
 }
+
+type blockingVerifier struct {
+	crop    *crops.Crop
+	key     string
+	entered chan struct{}
+	release chan struct{}
+}
+
+func (b *blockingVerifier) Find(context.Context, string) (*crops.Crop, error) {
+	if b.entered != nil {
+		close(b.entered)
+		<-b.release
+	}
+	return b.crop, nil
+}
+
+func (b *blockingVerifier) DeviceKey(*crops.Crop) (string, bool) { return b.key, true }
+
+func TestAuthnGenerationFenceBlocksStaleCacheRepopulationOnRotation(t *testing.T) {
+	const id = "6718f0a1b2c3d4e5f6a7b8c9"
+	const oldKey = "old-device-key-before-rotation"
+	store := cache.NewStore(nil)
+	verifier := &blockingVerifier{
+		crop:    cropWithID(t, id),
+		key:     oldKey,
+		entered: make(chan struct{}),
+		release: make(chan struct{}),
+	}
+	c := NewAuthnController(config.MQTT{AuthnToken: testToken}, verifier, store,
+		NewTopicResolver("smartpot/v1"), slog.New(slog.DiscardHandler))
+
+	bodyOld := `{"username":"` + id + `","password":"` + oldKey + `","clientid":"smartpot-` + id + `"}`
+	done := make(chan authnResponse, 1)
+	go func() {
+		done <- decode(t, doAuthn(c, testToken, bodyOld))
+	}()
+
+	// Esperar a que la autenticación lenta haya leído la clave vieja en PostgreSQL.
+	<-verifier.entered
+	// Rotar la clave y disparar Invalidate antes de que la goroutine lenta escriba en caché (H5).
+	c.Invalidate(id)
+	close(verifier.release)
+
+	if got := <-done; got.Result != "deny" {
+		t.Fatalf("stale authn racing with Invalidate must be denied, got %q", got.Result)
+	}
+	if _, hit := store.Get(deviceKeyCachePrefix + id); hit {
+		t.Fatal("stale authn must never repopulate the cache with a revoked key")
+	}
+}

@@ -41,6 +41,7 @@ func (s CircuitState) String() string {
 type CircuitBreaker struct {
 	mu           sync.Mutex
 	state        CircuitState
+	generation   uint64
 	failures     int
 	threshold    int
 	cooldown     time.Duration
@@ -78,6 +79,7 @@ func (cb *CircuitBreaker) State() CircuitState {
 func (cb *CircuitBreaker) checkState(now time.Time) {
 	if cb.state == StateOpen && now.After(cb.lastFailure.Add(cb.cooldown)) {
 		cb.state = StateHalfOpen
+		cb.generation++
 		cb.halfOpenBusy.Store(false)
 	}
 }
@@ -93,18 +95,49 @@ func (cb *CircuitBreaker) Execute(fn func() error) error {
 		return apperr.Unavailable(unavailableMsg)
 	}
 
-	if cb.state == StateHalfOpen {
+	isHalfOpenProbe := cb.state == StateHalfOpen
+	if isHalfOpenProbe {
 		if cb.halfOpenBusy.Swap(true) {
 			cb.mu.Unlock()
 			return apperr.Unavailable(unavailableMsg)
 		}
 	}
+	gen := cb.generation
 	cb.mu.Unlock()
 
+	completed := false
+	defer func() {
+		if completed {
+			return
+		}
+		// Un pánico dentro de fn debe liberar la sonda HALF-OPEN y contabilizarse como fallo.
+		cb.mu.Lock()
+		defer cb.mu.Unlock()
+		if isHalfOpenProbe {
+			cb.halfOpenBusy.Store(false)
+		}
+		if cb.generation == gen {
+			cb.failures++
+			cb.lastFailure = cb.clock()
+			if cb.state == StateHalfOpen || cb.failures >= cb.threshold {
+				cb.state = StateOpen
+				cb.generation++
+			}
+		}
+	}()
+
 	err := fn()
+	completed = true
 
 	cb.mu.Lock()
 	defer cb.mu.Unlock()
+	if isHalfOpenProbe {
+		cb.halfOpenBusy.Store(false)
+	}
+	// Descarta transiciones de llamadas rezagadas cuya época ya avanzó (evita cerrar un circuito OPEN).
+	if cb.generation != gen {
+		return err
+	}
 	now = cb.clock()
 
 	if err != nil {
@@ -115,26 +148,28 @@ func (cb *CircuitBreaker) Execute(fn func() error) error {
 			if cb.state == StateHalfOpen {
 				cb.state = StateClosed
 				cb.failures = 0
+				cb.generation++
 			}
-			cb.halfOpenBusy.Store(false)
 			return err
 		}
 		cb.failures++
 		cb.lastFailure = now
-		cb.halfOpenBusy.Store(false)
 		// El circuito abre exactamente al alcanzar el umbral (5 fallos
 		// consecutivos por defecto), no con el primero. En HALF-OPEN un fallo
 		// vuelve a abrir de inmediato.
 		if cb.state == StateHalfOpen || cb.failures >= cb.threshold {
 			cb.state = StateOpen
+			cb.generation++
 		}
 		return err
 	}
 
-	// Éxito: restablece el circuito
+	// Éxito en la época vigente: restablece el contador y cierra si era sonda HALF-OPEN.
 	cb.failures = 0
-	cb.state = StateClosed
-	cb.halfOpenBusy.Store(false)
+	if cb.state == StateHalfOpen {
+		cb.state = StateClosed
+		cb.generation++
+	}
 	return nil
 }
 
